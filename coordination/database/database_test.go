@@ -2,6 +2,7 @@
 package database
 
 import (
+	"database/sql"
 	"log"
 	"os"
 	"testing"
@@ -14,6 +15,50 @@ func TestMain(m *testing.M) {
 	err := InitializeDatabase("file::memory:?_foreign_keys=on")
 	log.Println(err)
 	os.Exit(m.Run())
+}
+
+func TestRoleMigrationDefaultsExistingAccountsToUserAndBootstrapIsOneTime(t *testing.T) {
+	require.NoError(t, InitializeDatabase("file::memory:?_foreign_keys=on"))
+	legacyID, err := CreateUser("legacy-admin", "ADMIN", "google", "legacy-subject")
+	require.NoError(t, err)
+	_, err = RawDB.Exec(`DELETE FROM schema_migrations WHERE version=1`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(RawDB))
+	legacy, err := GetUser(legacyID)
+	require.NoError(t, err)
+	require.Equal(t, RoleUser, NormalizeRole(legacy.UserType), "existing accounts must not inherit administrator privileges")
+
+	bootstrapped, err := EnsureBootstrapAdmin("owner@example.test", "legacy-subject")
+	require.NoError(t, err)
+	require.Equal(t, RoleSuperadmin, NormalizeRole(bootstrapped.UserType))
+	_, err = EnsureBootstrapAdmin("second@example.test", "second-subject")
+	require.ErrorIs(t, err, sql.ErrNoRows, "the bootstrap setting must not create another superadmin")
+	users, err := ListUsers()
+	require.NoError(t, err)
+	superadmins := 0
+	for _, u := range users {
+		if NormalizeRole(u.UserType) == RoleSuperadmin {
+			superadmins++
+		}
+	}
+	require.Equal(t, 1, superadmins)
+}
+
+func TestPerPeerEndpointCandidatesArePersistedAndReplaced(t *testing.T) {
+	require.NoError(t, InitializeDatabase("file::memory:?_foreign_keys=on"))
+	userID, err := CreateUser("endpoint-owner", "USER", "google", "endpoint-owner-subject")
+	require.NoError(t, err)
+	user, err := GetUser(userID)
+	require.NoError(t, err)
+	dev, err := user.CreateDevice(make([]byte, 32), "10.77.0.2", "refresh-hash", "access-hash", "test")
+	require.NoError(t, err)
+	require.NoError(t, ReplaceDevicePeerEndpoints(dev.DeviceId, map[string]string{"peer-a": "198.51.100.2:42000", "peer-b": "198.51.100.3:43000"}))
+	endpoint, err := GetDevicePeerEndpoint(dev.DeviceId, "peer-b")
+	require.NoError(t, err)
+	require.Equal(t, "198.51.100.3:43000", endpoint)
+	require.NoError(t, ReplaceDevicePeerEndpoints(dev.DeviceId, map[string]string{"peer-a": "198.51.100.2:42000"}))
+	_, err = GetDevicePeerEndpoint(dev.DeviceId, "peer-b")
+	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 func TestDatabaseWorkflow(t *testing.T) {
 	var user User
@@ -35,7 +80,6 @@ func TestDatabaseWorkflow(t *testing.T) {
 	})
 
 	t.Run("Create Group", func(t *testing.T) {
-		//t.Log(DbQueries)
 		grp, err := CreateGroup("devs", "Consists of all devlopers")
 		require.NoError(t, err)
 		require.NotEmpty(t, grp.GroupId)

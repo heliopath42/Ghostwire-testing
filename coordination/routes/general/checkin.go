@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/devlup-labs/Ghostwire/coordination-server/database"
 )
-
-// NOTE: ACL stands for Access Control List, i.e. allowlist
 
 type ACLEntry struct {
 	UserID        string
@@ -21,178 +23,146 @@ type ACLEntry struct {
 	PublicAddress string
 }
 
-// "DeviceID": ACLEntry object
 type ACL map[string]ACLEntry
-
-// "DeviceID": "sha256hash of the associated ACLEntry object"
 type ACLHashes map[string]string
 
-func getDevicesForEntity(entityId string, entityType string) ([]database.Device, error) {
-	switch entityType {
-	case "user":
-		user, err := database.GetUser(entityId)
-		if err != nil {
-			return nil, err
-		}
-		devices, err := user.GetDevices()
-		if err != nil {
-			return nil, err
-		}
-		return devices, nil
-	case "group":
-		grp, err := database.GetGroup(entityId)
-		if err != nil {
-			return nil, err
-		}
-		devices, err := grp.ListDevices()
-		return devices, nil
-	}
-	return []database.Device{}, nil
+type CheckinRequest struct {
+	DeviceId        string            `json:"deviceId"`
+	GwIp            string            `json:"gwIp"`
+	GwPort          int               `json:"gwPort"`
+	PublicIp        string            `json:"publicIp"`
+	PublicKey       []byte            `json:"publicKey"`
+	IsHealthy       *bool             `json:"isHealthy"`
+	AllowlistHashes ACLHashes         `json:"allowlistHashes"`
+	BlocklistHashes ACLHashes         `json:"blocklistHashes"`
+	PeerEndpoints   map[string]string `json:"peerEndpoints,omitempty"`
 }
 
-func GetACL(deviceId string) (allowlist ACL, err error) {
-	allowlist = make(ACL)
-
-	policies, err := database.ListPolicies()
+func GetACL(deviceID string) (ACL, error) {
+	source, err := database.GetDevice(deviceID)
 	if err != nil {
 		return nil, err
 	}
-
-	device, err := database.GetDevice(deviceId)
+	peers, err := database.AuthorizedPeerDevices(source)
 	if err != nil {
 		return nil, err
 	}
-	groupList, err := device.GetGroups()
-	if err != nil {
-		return nil, err
-	}
-PolicyLoop:
-	for _, policy := range policies {
-		if !(policy.Active) {
-			continue
-		}
-
-		// If deviceId is not found in policy's senders, skip it
-	PolicySwitch:
-		switch policy.SenderType {
-		case "user":
-			if device.UserId != policy.SenderId {
-				continue PolicyLoop
-			}
-		case "group":
-			for _, v := range groupList {
-				if v.GroupId == policy.SenderId {
-					// Applicable policy found, so continue
-					break PolicySwitch
-				}
-			}
-			// If no group matches, wrong policy
-			continue PolicyLoop
-		default:
-			return nil, errors.New("Invalid policy.SenderType")
-		}
-
-		receiverDevices, err := getDevicesForEntity(policy.ReceiverId, policy.ReceiverType)
+	result := make(ACL, len(peers))
+	for _, peer := range peers {
+		owner, err := database.GetUser(peer.UserId)
 		if err != nil {
 			return nil, err
 		}
-
-		for _, receiverDevice := range receiverDevices {
-			allowlist[receiverDevice.DeviceId] = ACLEntry{
-				UserID:        receiverDevice.UserId,
-				Name:          "NAME",
-				GwIp:          receiverDevice.GwIp,
-				PublicKey:     receiverDevice.PublicKey,
-				PublicAddress: receiverDevice.PublicIp,
-			}
+		result[peer.DeviceId] = ACLEntry{
+			UserID:        peer.UserId,
+			Name:          owner.UserName,
+			GwIp:          peer.GwIp,
+			PublicKey:     append([]byte(nil), peer.PublicKey...),
+			PublicAddress: peer.PublicIp,
 		}
 	}
-
-	return allowlist, nil
+	return result, nil
 }
 
 func CheckinHandler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Record valid and invalid checkins, and for audit log
-
 	w.Header().Set("Content-Type", "application/json")
-
-	var requestVars struct {
-		DeviceId        string    `json:"deviceId"`
-		GwIp            string    `json:"gwIp"`
-		GwPort          int       `json:"gwPort"`
-		IsHealthy       *bool     `json:"isHealthy"` // Pointer to detect whether field is unset or false
-		AllowlistHashes ACLHashes `json:"allowlistHashes"`
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Method Not Allowed"})
+		return
 	}
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	err := dec.Decode(&requestVars)
+	defer r.Body.Close()
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	var req CheckinRequest
+	if err := decoder.Decode(&req); err != nil {
+		writeCheckinError(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeCheckinError(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if req.DeviceId == "" || req.GwIp == "" || req.IsHealthy == nil || req.GwPort < 1 || req.GwPort > 65535 || !validWireGuardPublicKey(req.PublicKey) {
+		writeCheckinError(w, http.StatusBadRequest, "deviceId, gwIp, valid gwPort, publicKey, and isHealthy are required")
+		return
+	}
+	if !*req.IsHealthy {
+		writeCheckinError(w, http.StatusNotAcceptable, "Device reported unhealthy")
+		return
+	}
+	endpoint := ""
+	if req.PublicIp != "" {
+		var valid bool
+		endpoint, valid = validPeerEndpoint(req.PublicIp)
+		if !valid {
+			writeCheckinError(w, http.StatusBadRequest, "publicIp must be a valid UDP endpoint")
+			return
+		}
+		_, portText, _ := net.SplitHostPort(endpoint)
+		endpointPort, _ := strconv.Atoi(portText)
+		if endpointPort != req.GwPort {
+			writeCheckinError(w, http.StatusBadRequest, "publicIp port must match gwPort")
+			return
+		}
+	}
+	if len(req.PeerEndpoints) > 256 {
+		writeCheckinError(w, http.StatusBadRequest, "too many peer endpoints")
+		return
+	}
+	for peerID, candidate := range req.PeerEndpoints {
+		if peerID == "" || peerID == req.DeviceId {
+			writeCheckinError(w, http.StatusBadRequest, "invalid peer endpoint entry")
+			return
+		}
+		if _, ok := validPeerEndpoint(candidate); !ok {
+			writeCheckinError(w, http.StatusBadRequest, "invalid peer endpoint")
+			return
+		}
+	}
+
+	device, status, err := authorizedDevice(r, req.DeviceId)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Invalid JSON"})
+		writeCheckinError(w, status, err.Error())
 		return
 	}
-
-	if requestVars.DeviceId == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Missing field deviceId"})
+	if device.GwIp != req.GwIp || string(device.PublicKey) != string(req.PublicKey) {
+		writeCheckinError(w, http.StatusForbidden, "device address or public key does not match registration")
 		return
 	}
-	if requestVars.GwIp == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Missing field gwIp"})
+	if err := device.UpdatePublicEndpoint(endpoint, time.Now().UTC()); err != nil {
+		http.Error(w, "Failed to update device", http.StatusInternalServerError)
 		return
 	}
-	if requestVars.IsHealthy == nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Missing field isHealthy"})
+	if err := database.ReplaceDevicePeerEndpoints(device.DeviceId, req.PeerEndpoints); err != nil {
+		http.Error(w, "Failed to update peer endpoints", http.StatusInternalServerError)
 		return
 	}
-
-	if !(*requestVars.IsHealthy) {
-		w.WriteHeader(http.StatusNotAcceptable)
-		w.Write([]byte("Disconnect"))
-		return
-	}
-
-	// Handle updates in ACL
-	allowlist, err := GetACL(requestVars.DeviceId)
+	allowlist, err := GetACL(device.DeviceId)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			w.WriteHeader(http.StatusNotFound)
-			json.NewEncoder(w).Encode(map[string]string{"message": "Not found" + err.Error()})
+			writeCheckinError(w, http.StatusNotFound, "Device not found")
 		} else {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
+			http.Error(w, "Failed to resolve authorized peers", http.StatusInternalServerError)
 		}
 		return
 	}
-
-	for deviceId, hash := range requestVars.AllowlistHashes {
-		entry, ok := allowlist[deviceId]
-		if !ok {
-			// This key is in server's allowlist,
-			// but not the device's.
-			// Keep it in `allowlist`
-		} else {
-			if hash == createACLEntryHash(entry) {
-				// No changes required
-				delete(allowlist, deviceId)
-			}
+	for peerID, hash := range req.AllowlistHashes {
+		if entry, exists := allowlist[peerID]; exists && hash == createACLEntryHash(entry) {
+			delete(allowlist, peerID)
 		}
 	}
+	_ = json.NewEncoder(w).Encode(map[string]ACL{"allowlist": allowlist, "blocklist": {}})
+}
 
-	res := map[string]ACL{}
-	if len(allowlist) != 0 {
-		res["allowlist"] = allowlist
-	}
-
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(res)
+func writeCheckinError(w http.ResponseWriter, status int, message string) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
 }
 
 func createACLEntryHash(entry ACLEntry) string {
-	b, _ := json.Marshal(entry)
-	// TODO: Error handling
-	sum := sha256.Sum256(b)
+	body, _ := json.Marshal(entry)
+	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
 }

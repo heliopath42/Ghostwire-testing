@@ -39,13 +39,22 @@ type Device struct {
 
 type Policy struct {
 	PolicyId         string    `gorm:"column:policyId;primaryKey"`
+	PolicyID         string    `gorm:"-"`
+	PolicyType       string    `gorm:"column:policyType;not null;default:allow"`
 	PolicyName       string    `gorm:"column:policyName;not null"`
 	PolicyDesc       string    `gorm:"column:policyDesc;not null"`
 	SenderType       string    `gorm:"column:senderType;not null"`
 	SenderId         string    `gorm:"column:senderId;not null"`
+	SenderID         string    `gorm:"-"`
 	ReceiverType     string    `gorm:"column:receiverType;not null"`
 	ReceiverId       string    `gorm:"column:receiverId;not null"`
+	ReceiverID       string    `gorm:"-"`
+	Bidirectional    bool      `gorm:"column:bidirectional;not null;default:false"`
 	Active           bool      `gorm:"column:active;not null;default:true"`
+	Priority         int       `gorm:"column:priority;not null;default:100"`
+	Protocol         string    `gorm:"column:protocol;not null;default:''"`
+	Port             int       `gorm:"column:port;not null;default:0"`
 	CreatedTimestamp time.Time `gorm:"column:createdTimestamp;not null"`
+	UpdatedTimestamp time.Time `gorm:"column:updatedTimestamp;not null;default:CURRENT_TIMESTAMP"`
 	CreatedBy        string    `gorm:"column:createdBy;not null"`
 }

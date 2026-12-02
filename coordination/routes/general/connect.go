@@ -3,6 +3,7 @@ package general
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 )
 
 type connectReq struct {
@@ -17,84 +18,50 @@ type connectResponse struct {
 	BlockList []string `json:"blockList"`
 }
 
-type deviceData struct { // This is a temporary database. SQLite to be implemented later on.
-	DeviceID  string
-	GWIP      string
-	GWPort    int
-	AllowList []string
-	BlockList []string
-}
-
-var mockDevices = map[string]deviceData{
-	"device-001": {
-		DeviceID:  "device-001",
-		GWIP:      "100.64.0.10",
-		GWPort:    51820,
-		AllowList: []string{"research-server", "db-server"},
-		BlockList: []string{"finance-server"},
-	},
-	"device-002": {
-		DeviceID:  "device-002",
-		GWIP:      "100.64.0.11",
-		GWPort:    51820,
-		AllowList: []string{"content-server"},
-		BlockList: []string{},
-	},
-}
-
 func ConnectHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 
-	// Disable caching
-	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("Expires", "0")
-
-	// Only allow POST
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Method Not Allowed"})
 		return
 	}
 
 	var req connectReq
-
-	// Decode JSON request
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Invalid JSON"})
 		return
 	}
-
-	// Validate request
 	if req.DeviceID == "" {
-		http.Error(w, "deviceId is required", http.StatusBadRequest)
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "deviceId is required"})
 		return
 	}
-
-	// Optional health check
 	if !req.IsHealthy {
-		http.Error(w, "Device reported unhealthy", http.StatusNotAcceptable)
+		w.WriteHeader(http.StatusNotAcceptable)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Device reported unhealthy"})
 		return
 	}
 
-	// Look up device in mock database
-	device, exists := mockDevices[req.DeviceID]
-	if !exists {
-		http.Error(w, "Device not found", http.StatusNotFound)
-		return
-	}
-
-	response := connectResponse{
-		GWIP:      device.GWIP,
-		GWPort:    device.GWPort,
-		AllowList: device.AllowList,
-		BlockList: device.BlockList,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	err = json.NewEncoder(w).Encode(response)
+	device, status, err := authorizedDevice(r, req.DeviceID)
 	if err != nil {
-		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
 		return
 	}
+	if err := device.UpdateLastAccessTime(time.Now()); err != nil {
+		http.Error(w, "Failed to update device", http.StatusInternalServerError)
+		return
+	}
+
+	json.NewEncoder(w).Encode(connectResponse{
+		GWIP:      device.GwIp,
+		GWPort:    51820,
+		AllowList: []string{},
+		BlockList: []string{},
+	})
 }

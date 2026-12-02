@@ -3,6 +3,7 @@ module github.com/devlup-labs/Ghostwire/coordination-server
 go 1.26.4
 
 require (
+	github.com/devlup-labs/Ghostwire/shared/relayticket v0.0.0
 	github.com/coreos/go-oidc/v3 v3.20.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
@@ -12,6 +13,8 @@ require (
 	gorm.io/gorm v1.31.2
 	modernc.org/sqlite v1.56.0
 )
+
+replace github.com/devlup-labs/Ghostwire/shared/relayticket => ../shared/relayticket
 
 require (
 	github.com/davecgh/go-spew v1.1.1 // indirect

@@ -28,7 +28,7 @@ func TestNewProxy(t *testing.T) {
 	if p.wireGuardAddr == nil {
 		t.Fatal("wireGuardAddr is nil")
 	}
-	if p.peer != peer {
+	if got := p.currentPeer(); got == nil || got.DeviceID != peer.DeviceID {
 		t.Fatal("peer was not stored correctly")
 	}
 }
@@ -80,11 +80,8 @@ func TestUpdatePeer(t *testing.T) {
 
 	p.UpdatePeer(peer)
 
-	if p.peer != peer {
+	if got := p.currentPeer(); got == nil || got.DeviceID != peer.DeviceID || got.PublicAddr.String() != peer.PublicAddr.String() {
 		t.Fatal("UpdatePeer() did not update peer")
-	}
-	if p.peer.DeviceID != "device-b" {
-		t.Fatalf("unexpected DeviceID: %s", p.peer.DeviceID)
 	}
 }
 

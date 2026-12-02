@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -309,15 +310,20 @@ func EnrollCallback(w http.ResponseWriter, r *http.Request) {
 	//
 	// If it doesn't exist yet, the session remains PENDING and
 	// an administrator can approve the user through the admin flow.
-	_, userErr := database.GetUserByOAuth(
+	approvedUser, userErr := database.GetUserByOAuth(
 		"google",
 		claims.Subject,
 	)
+	if errors.Is(userErr, sql.ErrNoRows) && claims.Email != "" && strings.EqualFold(strings.TrimSpace(claims.Email), strings.TrimSpace(os.Getenv("GHOSTWIRE_BOOTSTRAP_ADMIN_EMAIL"))) && os.Getenv("GHOSTWIRE_BOOTSTRAP_ADMIN_EMAIL") != "" {
+		approvedUser, userErr = database.EnsureBootstrapAdmin(claims.Email, claims.Subject)
+	}
 
 	status := "PENDING"
 
-	if userErr == nil {
+	if userErr == nil && !approvedUser.IsRevoked {
 		status = "APPROVED"
+	} else if userErr == nil {
+		status = "REVOKED"
 	} else if !errors.Is(userErr, sql.ErrNoRows) {
 		// We cannot safely distinguish database failure from
 		// a missing user without exposing sql.ErrNoRows here.
@@ -405,27 +411,30 @@ func EnrollmentStatusHandler(w http.ResponseWriter, r *http.Request) {
 	status := session.Status
 	email := session.Email
 	idToken := session.IDToken
+	oauthID := session.OAuthID
 	enrollmentMu.Unlock()
 
 	// The OAuth callback may have authenticated the user while
 	// they were still pending approval.
 	//
 	// Therefore, every poll re-checks the database.
-	if status == "PENDING" && session.OAuthID != "" {
+	if status == "PENDING" && oauthID != "" {
 		user, err := database.GetUserByOAuth(
 			"google",
-			session.OAuthID,
+			oauthID,
 		)
 
 		if err == nil {
-			status = "APPROVED"
+			status = "REVOKED"
+			if !user.IsRevoked {
+				status = "APPROVED"
+			}
 
 			enrollmentMu.Lock()
 			session.Status = "APPROVED"
 			idToken = session.IDToken
 			enrollmentMu.Unlock()
 
-			_ = user
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			http.Error(
 				w,

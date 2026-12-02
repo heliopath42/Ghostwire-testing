@@ -1,3 +1,8 @@
 test.db
 node_modules
+dist
 .DS_Store
+.env
+secrets/
+.env.*
+!.env.example

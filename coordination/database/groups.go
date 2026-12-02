@@ -47,7 +47,7 @@ func (g Group) ListDevices() (res []Device, err error) {
 }
 
 func (g Group) UpdateGroup(groupName string, groupDesc string) (err error) {
-	gorm.G[Group](db).Where(g).Updates(ctx, Group{
+	_, err = gorm.G[Group](db).Where("groupId = ?", g.GroupId).Updates(ctx, Group{
 		GroupName: groupName,
 		GroupDesc: groupDesc,
 	})
@@ -89,7 +89,7 @@ func CreateGroup(groupName string, groupDesc string) (grp Group, err error) {
 
 func GetGroup(groupId string) (g Group, err error) {
 	g, err = gorm.G[Group](db).Where("groupId = ?", groupId).Take(ctx)
-	return
+	return g, normalizeNotFound(err)
 }
 
 func DeleteGroup(groupId string) (rowsAffected int, err error) {

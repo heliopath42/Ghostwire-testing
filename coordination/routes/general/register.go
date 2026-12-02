@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -20,12 +23,17 @@ type RegisterRequest struct {
 }
 
 type RegisterResponse struct {
-	DeviceID  string   `json:"deviceId"`
-	VirtualIP string   `json:"virtualIp"`
-	AllowList []string `json:"allowList"`
+	DeviceID     string   `json:"deviceId"`
+	VirtualIP    string   `json:"virtualIp"`
+	AccessToken  string   `json:"accessToken"`
+	RefreshToken string   `json:"refreshToken"`
+	AllowList    []string `json:"allowList"`
 }
 
+const browserDemoPublicKey = "GHOSTWIRE_DEMO_ONLY_NOT_A_WIREGUARD_KEY"
+
 var oidcVerifier *oidc.IDTokenVerifier
+var virtualIPAllocationMu sync.Mutex
 
 // InitializeOIDC initializes the Google OIDC provider and creates the
 // verifier used by the registration endpoint.
@@ -157,6 +165,19 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 	// If the client supplied a DeviceID, this is an existing device
 	// registration/re-registration.
 	var device database.Device
+	// The browser dashboard currently uses one fixed placeholder key because
+	// it is not a WireGuard agent. Recover its existing per-user demo record if
+	// browser storage was cleared or the app was opened on localhost vs
+	// 127.0.0.1, which have separate localStorage namespaces. Real agent keys
+	// never take this path.
+	if req.DeviceID == "" && string(req.PublicKey) == browserDemoPublicKey {
+		if existing, lookupErr := database.GetDeviceByPublicKeyForUser(user.UserId, req.PublicKey); lookupErr == nil {
+			req.DeviceID = existing.DeviceId
+		} else if !errors.Is(lookupErr, sql.ErrNoRows) {
+			http.Error(w, "failed to lookup browser demo device", http.StatusInternalServerError)
+			return
+		}
+	}
 
 	if req.DeviceID != "" {
 		device, err = database.GetDevice(req.DeviceID)
@@ -173,10 +194,22 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Update information supplied by the device.
+			accessToken, err := generateToken()
+			if err != nil {
+				http.Error(w, "failed to create access token", http.StatusInternalServerError)
+				return
+			}
+			refreshToken, err := generateToken()
+			if err != nil {
+				http.Error(w, "failed to create refresh token", http.StatusInternalServerError)
+				return
+			}
 			if err := device.Update(database.Device{
-				PublicKey:      req.PublicKey,
-				LastAccessTime: time.Now(),
-				UserAgent:      r.UserAgent(),
+				PublicKey:        req.PublicKey,
+				LastAccessTime:   time.Now().UTC(),
+				UserAgent:        r.UserAgent(),
+				RefreshTokenHash: hashToken(refreshToken),
+				AccessTokenHash:  hashToken(accessToken),
 			}); err != nil {
 				http.Error(
 					w,
@@ -185,13 +218,16 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 				)
 				return
 			}
+			_ = database.InsertAudit(user.UserId, database.NormalizeRole(user.UserType), "device.registered", "device", device.DeviceId, map[string]bool{"reused": true})
 
 			allowList := BuildAllowList(claims.Email)
 
 			response := RegisterResponse{
-				DeviceID:  device.DeviceId,
-				VirtualIP: device.GwIp,
-				AllowList: allowList,
+				DeviceID:     device.DeviceId,
+				VirtualIP:    device.GwIp,
+				AccessToken:  accessToken,
+				RefreshToken: refreshToken,
+				AllowList:    allowList,
 			}
 
 			w.WriteHeader(http.StatusOK)
@@ -216,24 +252,30 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 		// so registration continues as a new device.
 	}
 
-	// Allocate a Ghostwire virtual IP for the new device.
-	virtualIP := AllocateVirtualIP()
-
 	// Generate device authentication tokens.
 	//
 	// Only their hashes are stored in the database. The raw tokens
 	// are returned to the client and can subsequently be used by
 	// the login flow.
-	accessToken := generateToken()
-	refreshToken := generateToken()
+	accessToken, err := generateToken()
+	if err != nil {
+		http.Error(w, "failed to create access token", http.StatusInternalServerError)
+		return
+	}
+	refreshToken, err := generateToken()
+	if err != nil {
+		http.Error(w, "failed to create refresh token", http.StatusInternalServerError)
+		return
+	}
 
 	accessTokenHash := hashToken(accessToken)
 	refreshTokenHash := hashToken(refreshToken)
 
-	// Create the device and associate it with the authenticated user.
-	device, err = user.CreateDevice(
+	// Allocate a unique virtual IP and create the device while holding the
+	// process-local allocator lock. The coordination server currently runs
+	// as a single process; persisted devices reserve their addresses across restarts.
+	device, err = createDeviceWithAllocatedIP(user,
 		req.PublicKey,
-		virtualIP,
 		refreshTokenHash,
 		accessTokenHash,
 		r.UserAgent(),
@@ -247,14 +289,17 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
+	_ = database.InsertAudit(user.UserId, database.NormalizeRole(user.UserType), "device.registered", "device", device.DeviceId, map[string]bool{"reused": false})
 
 	// Build the initial access-control list for the device.
 	allowList := BuildAllowList(claims.Email)
 
 	response := RegisterResponse{
-		DeviceID:  device.DeviceId,
-		VirtualIP: device.GwIp,
-		AllowList: allowList,
+		DeviceID:     device.DeviceId,
+		VirtualIP:    device.GwIp,
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		AllowList:    allowList,
 	}
 
 	w.WriteHeader(http.StatusCreated)
@@ -264,12 +309,28 @@ func RegisterHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// AllocateVirtualIP currently returns a placeholder IP.
-//
-// This will eventually be replaced by the coordination server's
-// actual virtual-IP allocation mechanism.
-func AllocateVirtualIP() string {
-	return "10.0.0.5"
+func createDeviceWithAllocatedIP(user database.User, publicKey []byte, refreshTokenHash, accessTokenHash, userAgent string) (database.Device, error) {
+	virtualIPAllocationMu.Lock()
+	defer virtualIPAllocationMu.Unlock()
+
+	devices, err := database.ListAllDevices()
+	if err != nil {
+		return database.Device{}, err
+	}
+	used := make(map[string]struct{}, len(devices))
+	for _, device := range devices {
+		if ip := net.ParseIP(device.GwIp); ip != nil && ip.To4() != nil {
+			used[ip.To4().String()] = struct{}{}
+		}
+	}
+	for lastOctet := 2; lastOctet <= 254; lastOctet++ {
+		candidate := fmt.Sprintf("10.77.0.%d", lastOctet)
+		if _, exists := used[candidate]; exists {
+			continue
+		}
+		return user.CreateDevice(publicKey, candidate, refreshTokenHash, accessTokenHash, userAgent)
+	}
+	return database.Device{}, errors.New("Ghostwire virtual IP pool 10.77.0.2-10.77.0.254 is exhausted")
 }
 
 // BuildAllowList currently returns a placeholder ACL.
@@ -277,8 +338,5 @@ func AllocateVirtualIP() string {
 // The actual implementation will eventually derive this from
 // Ghostwire groups/policies.
 func BuildAllowList(email string) []string {
-	return []string{
-		"10.0.0.6",
-		"10.0.0.7",
-	}
+	return []string{}
 }

@@ -1,245 +1,137 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Bell, HelpCircle, Power, Search } from 'lucide-react';
+import React, { useState } from 'react';
+import { Bell, HelpCircle, Search, Trash2 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { DashboardDevice, useAuth } from '../auth';
 
-// Centralized device data for both the table and search suggestions
-const DEVICE_LIST = [
-  { id: 1, name: 'DB-Cluster-Primary', ip: '10.0.4.15', tag: 'db.internal.corp', status: 'online' },
-  { id: 2, name: 'App-Server-01', ip: '10.0.2.100', tag: 'app01.prod.corp', status: 'online' },
-  { id: 3, name: 'Legacy-Backup-Node', ip: '192.168.1.55', tag: 'Unreachable', status: 'offline' },
-  { id: 4, name: 'K8s-Control-Plane', ip: '10.0.1.10', tag: 'k8s-cp.internal', status: 'online' }
-];
+function recentlySeen(device: DashboardDevice): boolean {
+  const lastAccess = Date.parse(device.lastAccessAt);
+  return Number.isFinite(lastAccess) && Date.now() - lastAccess < 5 * 60 * 1000;
+}
+
+function formatTime(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Unknown' : date.toLocaleString();
+}
 
 export const Home: React.FC = () => {
-  const [isConnected, setIsConnected] = useState(false);
-  const [showNotifications, setShowNotifications] = useState(false);
+  const { account, revokeDevice } = useAuth();
+  const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState('');
-  
-  const notificationRef = useRef<HTMLDivElement>(null);
-
-  // Close notifications popover on click outside
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (notificationRef.current && !notificationRef.current.contains(event.target as Node)) {
-        setShowNotifications(false);
-      }
-    };
-
-    if (showNotifications) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
-
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-    };
-  }, [showNotifications]);
-
-  // Filter devices based on name or IP matching the search query
-  const filteredDevices = DEVICE_LIST.filter(device => 
-    device.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-    device.ip.includes(searchQuery)
-  );
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const devices = account?.devices ?? [];
+  const query = searchQuery.trim().toLowerCase();
+  const filteredDevices = devices.filter((device) => !query || [
+      device.deviceId,
+      device.virtualIp,
+      device.publicIp ?? '',
+      device.userAgent,
+    ].some((value) => value.toLowerCase().includes(query)));
 
   return (
-    <div className="flex-1 bg-[#121214] text-gray-200 flex flex-col h-screen relative overflow-hidden">
-      <style>{`
-        @keyframes customFadeIn {
-          from { opacity: 0; transform: scale(0.95); }
-          to { opacity: 1; transform: scale(1); }
-        }
-        @keyframes customSlideUp {
-          from { opacity: 0; transform: translateY(20px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        @keyframes customSlideDown {
-          from { opacity: 0; transform: translateY(-15px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        .animate-fade-in {
-          animation: customFadeIn 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        }
-        .animate-slide-up {
-          animation: customSlideUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        }
-        .animate-slide-down {
-          animation: customSlideDown 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        }
-      `}</style>
-
-      {/* Dynamic Header */}
-      <header className="flex justify-between items-center p-6 z-10 w-full h-[88px]">
-        {isConnected ? (
-          <div className="flex-1 max-w-3xl animate-slide-down relative">
-            <div className="relative flex items-center w-full">
-              <Search className="absolute left-3 text-gray-500" size={18} />
-              <input 
-                type="text" 
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search devices, IPs, or tags..." 
-                className="w-full bg-[#1A1A1C] border border-[#2A2A2D] text-[#DDDDDD] text-sm rounded-md pl-10 pr-4 py-2.5 focus:outline-none focus:border-[#4A4A4D] transition-colors placeholder-gray-600"
-              />
-            </div>
-
-            {/* Search Suggestions Dropdown */}
-            {searchQuery.length > 0 && (
-              <div className="absolute top-full left-0 right-0 mt-2 bg-[#1A1A1C] border border-[#2A2A2D] rounded-md shadow-[0_10px_30px_rgba(0,0,0,0.8)] z-50 overflow-hidden animate-fade-in">
-                {filteredDevices.length > 0 ? (
-                  filteredDevices.map(device => (
-                    <div key={device.id} className="px-4 py-2.5 border-b border-[#2A2A2D] last:border-0 hover:bg-[#222225] transition-colors cursor-pointer flex justify-between items-center">
-                      <span className="text-[#DDDDDD] text-sm font-medium">{device.name}</span>
-                      <span className="text-gray-500 font-mono text-xs">{device.ip}</span>
-                    </div>
-                  ))
-                ) : (
-                  <div className="px-4 py-4 text-[#8E8E93] text-sm text-center">
-                    No such devices found
-                  </div>
-                )}
+    <div className="relative flex h-screen flex-1 flex-col overflow-hidden bg-[#121214] text-gray-200">
+      <header className="z-10 flex h-[88px] w-full items-center justify-between gap-6 p-6">
+        <div className="relative flex-1">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500" size={18} />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            placeholder="Search devices or addresses"
+            aria-label="Search devices or addresses"
+            className="w-full border border-[#2A2A2D] bg-[#1A1A1C] py-2.5 pl-10 pr-4 text-sm text-[#DDDDDD] placeholder-gray-600 focus:border-[#4A4A4D] focus:outline-none"
+          />
+        </div>
+        <div className="flex items-center gap-2 border-l border-[#2A2A2D] pl-4">
+          <div className="relative">
+            <button
+              type="button"
+              title="Notifications"
+              aria-label="Notifications"
+              onClick={() => setShowNotifications(!showNotifications)}
+              className="rounded-md p-2 text-[#DDDDDD] transition-colors hover:bg-[#1C1917] hover:text-white"
+            >
+              <Bell size={20} />
+            </button>
+            {showNotifications && (
+              <div className="absolute right-0 top-full z-20 mt-2 border border-[#2A2A2D] bg-[#1A1A1C] px-4 py-3 text-xs text-gray-400">
+                No new notifications
               </div>
             )}
           </div>
-        ) : (
-          <div className="flex-1" />
-        )}
-
-        <div className="flex items-center gap-4 ml-6">
-          {isConnected && (
-            <button 
-              onClick={() => setIsConnected(false)}
-              className="animate-fade-in flex items-center gap-2 px-4 py-2 border border-red-900/50 text-red-500 bg-[#2D1517]/40 hover:bg-[#2D1517]/80 rounded-md text-sm font-medium transition-colors cursor-pointer"
-            >
-              <Power size={16} />
-              DISCONNECT
-            </button>
-          )}
-
-          <div className="flex items-center gap-2 border-l border-[#2A2A2D] pl-4 ml-2">
-            {/* Notification Button & Popover */}
-            <div ref={notificationRef} className="relative flex items-center">
-              <button 
-                type="button" 
-                title="Notifications"
-                onClick={() => setShowNotifications(!showNotifications)}
-                className="p-2 rounded-lg text-[#DDDDDD] hover:text-white hover:bg-[#1C1917] transition-all duration-200 cursor-pointer"
-              >
-                <Bell size={20} />
-              </button>
-              
-              {showNotifications && (
-                <div className="absolute top-full right-0 mt-2 bg-[#1A1A1C] border border-[#2A2A2D] rounded-md px-3 py-2 text-xs text-[#8E8E93] whitespace-nowrap shadow-[0_10px_30px_rgba(0,0,0,0.8)] z-50 animate-fade-in">
-                  No new notifications
-                </div>
-              )}
-            </div>
-
-            <button 
-              type="button" 
-              title="Help"
-              aria-label="Help"
-              className="p-2 rounded-lg text-[#DDDDDD] hover:text-white hover:bg-[#1C1917] transition-all duration-200 cursor-pointer"
-            >
-              <HelpCircle size={20} />
-            </button>
-          </div>
+          <button type="button" title="Help" aria-label="Help" className="rounded-md p-2 text-[#DDDDDD] hover:bg-[#1C1917] hover:text-white">
+            <HelpCircle size={20} />
+          </button>
         </div>
       </header>
 
-      {/* Main Content Area */}
-      <main className="flex-1 flex flex-col items-center overflow-y-auto w-full relative">
-        
-        {/* DISCONNECTED STATE */}
-        {!isConnected && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center -mt-24 animate-fade-in select-none">
-            <div className="mb-8 px-3 py-1 rounded bg-[#2D1517]/80 border border-red-900/50 flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-red-500" />
-              <span className="text-xs font-mono tracking-widest text-red-300 uppercase font-semibold">
-                DISCONNECTED
-              </span>
+      <main className="w-full flex-1 overflow-y-auto px-6 pb-12">
+        <div className="mx-auto max-w-5xl pt-6">
+          <div className="mb-8 flex items-end justify-between gap-4">
+            <div>
+              <p className="mb-2 font-mono text-[11px] uppercase tracking-widest text-[#F59E0B]">Device registry</p>
+              <h1 className="text-2xl font-semibold text-[#DDDDDD]">Your devices</h1>
             </div>
-
-            <button
-              onClick={() => setIsConnected(true)}
-              className="group relative w-48 h-48 rounded-full flex items-center justify-center transition-all duration-300 focus:outline-none bg-[#1C1917] border-2 border-[#F59E0B]/80 shadow-[0_0_50px_rgba(245,158,11,0.35)] hover:shadow-[0_0_65px_rgba(245,158,11,0.55)] hover:border-[#FFB800] cursor-pointer"
-            >
-              <div className="w-36 h-36 rounded-full border border-[#F59E0B]/40 bg-[#F59E0B]/10 flex items-center justify-center transition-all duration-300 group-hover:bg-[#F59E0B]/20 group-hover:border-[#F59E0B]/70 group-hover:scale-105">
-                <Power
-                  size={48}
-                  className="text-[#F59E0B] group-hover:text-[#FFC107] group-hover:scale-110 transition-all duration-300"
-                />
-              </div>
-            </button>
+            <span className="font-mono text-sm text-gray-500">{devices.length} registered</span>
           </div>
-        )}
 
-        {/* CONNECTED STATE (Dashboard) */}
-        {isConnected && (
-          <div className="w-full max-w-5xl px-6 pt-6 pb-12 animate-slide-up">
-            
-            <div className="bg-[#1C1405] border border-[#F59E0B]/20 rounded-md p-5 flex items-center justify-between mb-10">
-              <div className="flex items-center gap-4">
-                <div className="w-2.5 h-2.5 rounded-full bg-[#F59E0B] shadow-[0_0_8px_rgba(245,158,11,0.8)]" />
-                <div>
-                  <h3 className="text-[#DDDDDD] font-semibold text-sm">Secure Connection Active</h3>
-                  <p className="text-gray-500 text-xs mt-1 font-mono">Gateway: gw-useast-01.ghostwire.net</p>
-                </div>
-              </div>
-              <div className="flex gap-3">
-                <span className="px-2.5 py-1 text-[11px] font-mono tracking-wider text-gray-400 border border-[#2A2A2D] rounded bg-[#141416]">WIREGUARD</span>
-                <span className="px-2.5 py-1 text-[11px] font-mono tracking-wider text-gray-400 border border-[#2A2A2D] rounded bg-[#141416]">TLS 1.3</span>
-              </div>
-            </div>
+          <div className="grid grid-cols-12 gap-4 border-b border-[#2A2A2D] px-4 pb-3 font-mono text-[11px] uppercase tracking-widest text-gray-500">
+            <div className="col-span-4">Device</div>
+            <div className="col-span-4">Addresses</div>
+            <div className="col-span-2">Last activity</div>
+            <div className="col-span-2 text-right">Details</div>
+          </div>
 
-            {/* Device List Table */}
-            <div className="w-full">
-              <div className="grid grid-cols-12 gap-4 text-[11px] font-mono tracking-widest text-gray-500 mb-4 px-4 uppercase">
-                <div className="col-span-4">Device Name</div>
-                <div className="col-span-5">Addresses</div>
-                <div className="col-span-3 text-right">Actions</div>
-              </div>
-
-              <div className="flex flex-col border-t border-[#1E1E20]">
-                {DEVICE_LIST.map((device) => {
-                  const isOffline = device.status === 'offline';
-                  
-                  return (
-                    <div 
-                      key={device.id} 
-                      className={`grid grid-cols-12 gap-4 items-center px-4 py-5 border-b border-[#1E1E20] ${
-                        isOffline ? 'opacity-60 bg-[#121214]' : 'hover:bg-[#161618] transition-colors'
-                      }`}
-                    >
-                      <div className="col-span-4 flex items-center gap-3">
-                        <div className={`w-1.5 h-1.5 rounded-full ${isOffline ? 'bg-gray-600' : 'bg-[#F59E0B]'}`} />
-                        <span className={`text-sm font-medium ${isOffline ? 'text-gray-500 line-through decoration-gray-700' : 'text-[#DDDDDD]'}`}>
-                          {device.name}
-                        </span>
-                      </div>
-                      <div className="col-span-5 flex flex-col">
-                        <span className={`text-sm font-mono ${isOffline ? 'text-gray-600' : 'text-gray-400'}`}>
-                          {device.ip}
-                        </span>
-                        <span className={`text-xs font-mono mt-0.5 ${isOffline ? 'text-[#F59E0B]/50' : 'text-[#F59E0B]'}`}>
-                          {device.tag}
-                        </span>
-                      </div>
-                      <div className="col-span-3 flex justify-end">
-                        <button 
-                          className={`px-4 py-1.5 border text-xs tracking-wider rounded ${
-                            isOffline 
-                              ? 'border-[#1E1E20] text-gray-600 cursor-not-allowed' 
-                              : 'border-[#2A2A2D] text-gray-300 hover:bg-[#1E1E20] hover:text-white transition-colors cursor-pointer'
-                          }`}
-                        >
-                          {isOffline ? 'OFFLINE' : 'CONNECT'}
-                        </button>
-                      </div>
+          {filteredDevices.length > 0 ? (
+            <div>
+              {filteredDevices.map((device) => {
+                const active = recentlySeen(device);
+                return (
+                  <div key={device.deviceId} className="grid grid-cols-12 items-center gap-4 border-b border-[#1E1E20] px-4 py-5 hover:bg-[#161618]">
+                    <div className="col-span-4 flex min-w-0 items-center gap-3">
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${active ? 'bg-[#F59E0B]' : 'bg-gray-600'}`} />
+                      <span className="truncate font-mono text-sm text-[#DDDDDD]" title={device.deviceId}>{device.deviceId}</span>
                     </div>
-                  );
-                })}
-              </div>
+                    <div className="col-span-4 flex min-w-0 flex-col gap-1 font-mono text-xs">
+                      <span className="text-gray-300">Virtual: {device.virtualIp || 'Not assigned'}</span>
+                      <span className="truncate text-gray-500" title={device.publicIp}>Public: {device.publicIp || 'Not reported'}</span>
+                    </div>
+                    <div className="col-span-2 text-xs text-gray-400">{formatTime(device.lastAccessAt)}</div>
+                    <div className="col-span-2 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/properties?deviceId=${encodeURIComponent(device.deviceId)}`)}
+                        className="border border-[#2A2A2D] px-3 py-1.5 text-xs text-gray-300 transition-colors hover:bg-[#1E1E20] hover:text-white"
+                      >
+                        DETAILS
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Revoke device ${device.deviceId}`}
+                        title="Revoke device"
+                        onClick={async () => {
+                          if (!window.confirm('Revoke this device? It will lose coordination access immediately.')) return;
+                          setActionError('');
+                          try { await revokeDevice(device.deviceId); }
+                          catch (reason) { setActionError(reason instanceof Error ? reason.message : 'Could not revoke this device'); }
+                        }}
+                        className="border border-red-900/60 px-2 py-1.5 text-red-400 transition-colors hover:bg-red-950/40 hover:text-red-300"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          </div>
-        )}
+          ) : (
+            <div className="border-b border-[#1E1E20] px-4 py-12 text-center text-sm text-gray-500">
+              {devices.length === 0 ? 'No devices are registered to this account.' : 'No devices match this search.'}
+            </div>
+          )}
+          <p className="mt-4 text-xs text-gray-600">This timestamp can reflect sign-in or device activity; it is not proof of an agent check-in or a live WireGuard tunnel.</p>
+          {actionError && <p className="mt-3 text-sm text-red-400" role="alert">{actionError}</p>}
+        </div>
       </main>
     </div>
   );

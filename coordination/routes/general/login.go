@@ -3,18 +3,23 @@ package general
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"sync"
 	"time"
+
+	"github.com/devlup-labs/Ghostwire/coordination-server/database"
 )
 
 type LoginRequest struct {
 	DeviceID     string `json:"deviceId"`
 	RefreshToken string `json:"refreshToken"`
-	IsHealthy    *bool  `json:"isHealthy"` // pointer so a missing field is distinguishable from an explicit false, matching checkin.go
+	IsHealthy    *bool  `json:"isHealthy"`
 }
 
 type LoginResponse struct {
@@ -24,90 +29,51 @@ type LoginResponse struct {
 	BlockList    []string `json:"blockList"`
 }
 
-// authRecord is login's own mock device-auth store — kept separate from connect.go's mockDevices, since none of the existing stub files share state with each other either. A real devices table would likely hold these fields alongside the ones connect.go reads.
-type authRecord struct {
-	RefreshTokenHash string
-	RefreshExpiresAt time.Time
-	Revoked          bool
-	AllowList        []string
-	BlockList        []string
-}
-
-var (
-	// mockAuthMu guards mockAuth. Login is the first handler in this package that writes to shared state (rotating the refresh token on every successful login) — Go maps aren't safe for concurrent read/write, and net/http serves each request on its own goroutine.
-	mockAuthMu sync.Mutex
-
-	mockAuth = map[string]authRecord{
-		"device-001": {
-			RefreshTokenHash: hashToken("dev-refresh-token-001"),
-			RefreshExpiresAt: time.Now().Add(30 * 24 * time.Hour),
-			Revoked:          false,
-			AllowList:        []string{"research-server", "db-server"},
-			BlockList:        []string{"finance-server"},
-		},
-	}
-)
-
-// reauthBaseURL is where a client should send the user to redo SSO once its refresh token has expired.
-// TODO: Change this to be based on env vars, same as router.go's server Addr.
+const refreshTokenLifetime = 30 * 24 * time.Hour
+const accessTokenLifetime = 24 * time.Hour
 const reauthBaseURL = "https://ghostwire.example.com/enroll"
 
 func LoginHandler(w http.ResponseWriter, r *http.Request) {
-	// Matching checkin.go: Content-Type set once, up front, applying to every response path below — success or error — rather than being set (or forgotten) separately in each branch.
 	w.Header().Set("Content-Type", "application/json")
-
-	// This response can carry an access token, a refresh token, or a reauth URL — never let a cache or intermediary proxy hold a copy.
-	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("Expires", "0")
+	w.Header().Set("Cache-Control", "no-store")
 
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		json.NewEncoder(w).Encode(map[string]string{"message": "Method Not Allowed"})
 		return
 	}
-
 	defer r.Body.Close()
 
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
 	var req LoginRequest
-	if err := dec.Decode(&req); err != nil {
+	if err := decoder.Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"message": "Invalid JSON"})
 		return
 	}
-
-	if req.DeviceID == "" {
+	if req.DeviceID == "" || req.RefreshToken == "" || req.IsHealthy == nil {
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Missing field deviceId"})
+		json.NewEncoder(w).Encode(map[string]string{"message": "deviceId, refreshToken, and isHealthy are required"})
 		return
 	}
-	if req.RefreshToken == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Missing field refreshToken"})
-		return
-	}
-	if req.IsHealthy == nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Missing field isHealthy"})
+	if !*req.IsHealthy {
+		w.WriteHeader(http.StatusNotAcceptable)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Device reported unhealthy"})
 		return
 	}
 
-	mockAuthMu.Lock()
-	defer mockAuthMu.Unlock()
-
-	record, exists := mockAuth[req.DeviceID]
-	if !exists || hashToken(req.RefreshToken) != record.RefreshTokenHash {
-		// Same response for "no such device" and "wrong token" on purpose: a distinct message for "no such device" would let someone enumerate valid device IDs by watching which error comes back — the same issue connect.go currently has via its 404.
+	device, err := database.GetDevice(req.DeviceID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && subtle.ConstantTimeCompare([]byte(hashToken(req.RefreshToken)), []byte(device.RefreshTokenHash)) != 1) {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]string{"message": "Invalid refresh token"})
 		return
 	}
-
-	if time.Now().After(record.RefreshExpiresAt) {
-		// The one deliberate extension beyond checkin.go's plain {"message": ...} shape: this path needs to hand back a URL the client can act on, not just prose. Still the same map[string]string type, just a second key, added only where it's actually needed.
+	if err != nil {
+		http.Error(w, "Failed to load device", http.StatusInternalServerError)
+		return
+	}
+	if refreshTokenExpired(req.RefreshToken) {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]string{
 			"message":   "Refresh token expired",
@@ -115,45 +81,73 @@ func LoginHandler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-
-	if record.Revoked {
+	user, err := database.GetUser(device.UserId)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && user.IsRevoked) {
 		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Device has been revoked"})
+		json.NewEncoder(w).Encode(map[string]string{"message": "User is not authorized"})
+		return
+	}
+	if err != nil {
+		http.Error(w, "Failed to load user", http.StatusInternalServerError)
 		return
 	}
 
-	if !*req.IsHealthy {
-		w.WriteHeader(http.StatusNotAcceptable)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Device reported unhealthy"})
+	accessToken, err := generateToken()
+	if err != nil {
+		http.Error(w, "Failed to create access token", http.StatusInternalServerError)
+		return
+	}
+	refreshToken, err := generateToken()
+	if err != nil {
+		http.Error(w, "Failed to create refresh token", http.StatusInternalServerError)
+		return
+	}
+	if err := device.Update(database.Device{
+		LastAccessTime:   time.Now().UTC(),
+		RefreshTokenHash: hashToken(refreshToken),
+		AccessTokenHash:  hashToken(accessToken),
+	}); err != nil {
+		http.Error(w, "Failed to update device tokens", http.StatusInternalServerError)
 		return
 	}
 
-	newAccessToken := generateToken()
-	newRefreshToken := generateToken()
-
-	record.RefreshTokenHash = hashToken(newRefreshToken)
-	record.RefreshExpiresAt = time.Now().Add(30 * 24 * time.Hour)
-	mockAuth[req.DeviceID] = record
-
-	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(LoginResponse{
-		AccessToken:  newAccessToken,
-		RefreshToken: newRefreshToken,
-		AllowList:    record.AllowList,
-		BlockList:    record.BlockList,
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		AllowList:    []string{},
+		BlockList:    []string{},
 	})
 }
 
-// generateToken returns a cryptographically random, URL-safe token with 256 bits of entropy.
-func generateToken() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
+func generateToken() (string, error) {
+	b := make([]byte, 40)
+	binary.BigEndian.PutUint64(b[:8], uint64(time.Now().Unix()))
+	if _, err := rand.Read(b[8:]); err != nil {
+		return "", err
 	}
-	return base64.RawURLEncoding.EncodeToString(b)
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// hashToken returns a hex-encoded SHA-256 digest, so mockAuth (and later, a real devices table) never holds a directly usable token in plaintext.
+func refreshTokenExpired(token string) bool {
+	b, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(b) != 40 {
+		return true
+	}
+	issuedAt := time.Unix(int64(binary.BigEndian.Uint64(b[:8])), 0)
+	return issuedAt.After(time.Now()) || time.Since(issuedAt) > refreshTokenLifetime
+}
+
+func accessTokenExpired(token string) bool { return tokenExpired(token, accessTokenLifetime) }
+
+func tokenExpired(token string, lifetime time.Duration) bool {
+	b, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(b) != 40 {
+		return true
+	}
+	issuedAt := time.Unix(int64(binary.BigEndian.Uint64(b[:8])), 0)
+	return issuedAt.After(time.Now()) || time.Since(issuedAt) > lifetime
+}
+
 func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])

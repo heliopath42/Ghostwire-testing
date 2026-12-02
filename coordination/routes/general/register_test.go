@@ -87,11 +87,7 @@ func TestRegisterHandlerUnhealthyDevice(t *testing.T) {
 func TestBuildAllowList(t *testing.T) {
 	allowList := BuildAllowList("test@example.com")
 
-	if len(allowList) != 2 {
-		t.Fatalf("expected 2 allowed addresses, got %d", len(allowList))
-	}
-
-	if allowList[0] != "10.0.0.6" || allowList[1] != "10.0.0.7" {
-		t.Fatalf("unexpected allow list: %#v", allowList)
+	if len(allowList) != 0 {
+		t.Fatalf("expected no entries until policy evaluation is implemented, got %#v", allowList)
 	}
 }

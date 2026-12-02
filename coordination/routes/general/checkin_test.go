@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+var checkinAccessTokens = map[string]string{}
+
 func TestMain(m *testing.M) {
 	err := database.InitializeDatabase("file::memory:?_foreign_keys=on")
 	if err != nil {
@@ -22,6 +24,9 @@ func TestMain(m *testing.M) {
 }
 
 func SeedDatabase(t *testing.T) {
+	t.Helper()
+	require.NoError(t, database.InitializeDatabase("file::memory:?_foreign_keys=on"))
+	checkinAccessTokens = map[string]string{}
 	aliceUserId, err := database.CreateUser("alice", "regular", "", "")
 	require.NoError(t, err)
 	aliceUser, err := database.GetUser(aliceUserId)
@@ -35,15 +40,24 @@ func SeedDatabase(t *testing.T) {
 	charlieUser, err := database.GetUser(charlieUserId)
 	require.NoError(t, err)
 
-	_, err = aliceUser.CreateDevice([]byte("alice_pub_key1"), "10.0.0.1", "e", "", "Ubuntu")
+	aliceAccess, err := generateToken()
 	require.NoError(t, err)
-	_, err = aliceUser.CreateDevice([]byte("alice_pub_key2"), "10.0.0.2", "e", "", "Arch Linux")
+	aliceDevice, err := aliceUser.CreateDevice(testPublicKeyBytes(t), "10.0.0.1", hashToken("alice-refresh-1"), hashToken(aliceAccess), "Ubuntu")
+	require.NoError(t, err)
+	checkinAccessTokens[aliceDevice.DeviceId] = aliceAccess
+	aliceAccess2, err := generateToken()
+	require.NoError(t, err)
+	_, err = aliceUser.CreateDevice(testPublicKeyBytes(t), "10.0.0.2", hashToken("alice-refresh-2"), hashToken(aliceAccess2), "Arch Linux")
 	require.NoError(t, err)
 
-	_, err = bobUser.CreateDevice([]byte("bob_pub_key"), "10.0.1.1", "e", "", "Fedora")
+	bobAccess, err := generateToken()
+	require.NoError(t, err)
+	_, err = bobUser.CreateDevice(testPublicKeyBytes(t), "10.0.1.1", hashToken("bob-refresh"), hashToken(bobAccess), "Fedora")
 	require.NoError(t, err)
 
-	_, err = charlieUser.CreateDevice([]byte("charlie_pub_key"), "10.0.2.1", "e", "", "MacOS")
+	charlieAccess, err := generateToken()
+	require.NoError(t, err)
+	_, err = charlieUser.CreateDevice(testPublicKeyBytes(t), "10.0.2.1", hashToken("charlie-refresh"), hashToken(charlieAccess), "MacOS")
 	require.NoError(t, err)
 
 	devGrp, err := database.CreateGroup("devs", "All Developers")
@@ -132,6 +146,8 @@ func TestCheckinHandler_ValidationErrors(t *testing.T) {
 			payload: map[string]any{
 				"deviceId":  "dev123",
 				"gwIp":      "10.0.0.1",
+				"gwPort":    51820,
+				"publicKey": testPublicKeyBytes(t),
 				"isHealthy": false,
 			},
 			expectedStatus: http.StatusNotAcceptable,
@@ -164,6 +180,8 @@ func TestCheckinHandler_WithSeededACL(t *testing.T) {
 	payload := map[string]any{
 		"deviceId":  aliceDev[0].DeviceId,
 		"gwIp":      aliceDev[0].GwIp,
+		"gwPort":    51820,
+		"publicKey": aliceDev[0].PublicKey,
 		"isHealthy": true,
 		"allowlistHashes": ACLHashes{
 			"0": "outdated_hash_triggering_resync",
@@ -175,10 +193,11 @@ func TestCheckinHandler_WithSeededACL(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/checkin", bytes.NewBuffer(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+checkinAccessTokens[aliceDev[0].DeviceId])
 	rec := httptest.NewRecorder()
 
 	CheckinHandler(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	var res map[string]ACL
 	err = json.Unmarshal(rec.Body.Bytes(), &res)

@@ -16,7 +16,7 @@ func TestDiscoverPublicAddr(t *testing.T) {
 
 	p, err := NewProxy(
 		"127.0.0.1:0",
-		"127.0.0.1:0",
+		":0",
 		"127.0.0.1:51820",
 		nil,
 	)

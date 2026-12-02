@@ -1,0 +1,111 @@
+services:
+  coordination:
+    build:
+      context: .
+      dockerfile: coordination/Dockerfile
+    restart: unless-stopped
+    environment:
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?Set GOOGLE_CLIENT_ID in .env}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?Set GOOGLE_CLIENT_SECRET in .env}
+      GOOGLE_REDIRECT_URI: http://127.0.0.1:8000/enroll/callback
+      GHOSTWIRE_BOOTSTRAP_ADMIN_EMAIL: ${GHOSTWIRE_BOOTSTRAP_ADMIN_EMAIL:-}
+      GHOSTWIRE_LISTEN_ADDR: 0.0.0.0:8000
+      GHOSTWIRE_DATABASE_PATH: /data/ghostwire.db
+      GHOSTWIRE_RELAY_SIGNING_KEY: ${GHOSTWIRE_RELAY_SIGNING_KEY:-}
+      GHOSTWIRE_RELAY_HEARTBEAT_TOKEN: ${GHOSTWIRE_RELAY_HEARTBEAT_TOKEN:-}
+    volumes:
+      - ghostwire-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:8000/healthz",
+        ]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+  relay:
+    profiles: ["relay"]
+    build:
+      context: .
+      dockerfile: relay-server/Dockerfile
+    restart: unless-stopped
+    user: "${GHOSTWIRE_RELAY_UID:-100}:${GHOSTWIRE_RELAY_GID:-100}"
+    environment:
+      GHOSTWIRE_RELAY_ID: ${GHOSTWIRE_RELAY_ID:-edge-1}
+      GHOSTWIRE_RELAY_LISTEN_ADDR: :8443
+      GHOSTWIRE_RELAY_HEALTH_ADDR: :8081
+      GHOSTWIRE_RELAY_TLS_CERT: /run/relay/relay.crt
+      GHOSTWIRE_RELAY_TLS_KEY: /run/relay/relay.key
+      GHOSTWIRE_RELAY_PUBLIC_KEY: ${GHOSTWIRE_RELAY_PUBLIC_KEY:-}
+      GHOSTWIRE_RELAY_HEARTBEAT_TOKEN: ${GHOSTWIRE_RELAY_HEARTBEAT_TOKEN:-}
+      GHOSTWIRE_RELAY_PUBLIC_ENDPOINT: ${GHOSTWIRE_RELAY_PUBLIC_ENDPOINT:-}
+      GHOSTWIRE_COORDINATION_URL: http://coordination:8000
+      GHOSTWIRE_RELAY_MAX_SESSIONS: ${GHOSTWIRE_RELAY_MAX_SESSIONS:-512}
+      GHOSTWIRE_RELAY_MAX_PACKET_BYTES: ${GHOSTWIRE_RELAY_MAX_PACKET_BYTES:-2048}
+      GHOSTWIRE_RELAY_MAX_BYTES_PER_SECOND: ${GHOSTWIRE_RELAY_MAX_BYTES_PER_SECOND:-2097152}
+      GHOSTWIRE_RELAY_MAX_CONNECTIONS_PER_IP: ${GHOSTWIRE_RELAY_MAX_CONNECTIONS_PER_IP:-64}
+      GHOSTWIRE_RELAY_IDLE_TIMEOUT: ${GHOSTWIRE_RELAY_IDLE_TIMEOUT:-2m}
+    ports:
+      - "${GHOSTWIRE_RELAY_PORT:-8443}:8443/tcp"
+    volumes:
+      - ./secrets/relay.crt:/run/relay/relay.crt:ro
+      - ./secrets/relay.key:/run/relay/relay.key:ro
+    depends_on:
+      coordination:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:8081/healthz",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    mem_limit: 256m
+    cpus: 0.50
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  frontend:
+    build: ./client-frontend
+    restart: unless-stopped
+    depends_on:
+      coordination:
+        condition: service_healthy
+  proxy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    environment:
+      GHOSTWIRE_DOMAIN: ${GHOSTWIRE_DOMAIN:?Set GHOSTWIRE_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - frontend
+volumes:
+  ghostwire-data:
+  caddy-data:
+  caddy-config:

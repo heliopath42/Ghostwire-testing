@@ -1,8 +1,8 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { Network, Sliders, BarChart2, User, Settings } from 'lucide-react';
+import { Network, Sliders, BarChart2, User, Settings, LogOut, Shield } from 'lucide-react';
 
-export const Sidebar: React.FC = () => {
+export const Sidebar: React.FC<{ onSignOut: () => void; role?: string }> = ({ onSignOut, role }) => {
   const location = useLocation();
 
   return (
@@ -58,6 +58,7 @@ export const Sidebar: React.FC = () => {
             <BarChart2 size={20} className={location.pathname === '/traffic' ? 'text-[#F7C56E]' : 'text-[#DDDDDD]'} />
             <span>Traffic</span>
           </Link>
+          {['ADMIN','SUPERADMIN'].includes(role?.toUpperCase() ?? '') && <Link to="/admin/overview" className={`flex items-center gap-3 px-3 py-2.5 transition-colors ${location.pathname.startsWith('/admin')?'rounded-r-md border-l-2 border-[#FF9800] bg-[#141415] text-[#F7C56E]':'rounded-md text-[#DDDDDD] hover:bg-[#141416] hover:text-white'}`}><Shield size={20}/><span>Administration</span></Link>}
         </nav>
       </div>
 
@@ -86,6 +87,14 @@ export const Sidebar: React.FC = () => {
           <Settings size={20} className={location.pathname === '/settings' ? 'text-[#F7C56E]' : 'text-[#DDDDDD]'} />
           <span>Settings</span>
         </Link>
+        <button
+          type="button"
+          onClick={onSignOut}
+          className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium text-gray-400 transition-colors hover:bg-[#141416] hover:text-white"
+        >
+          <LogOut size={20} />
+          <span>Sign out</span>
+        </button>
       </div>
     </aside>
   );

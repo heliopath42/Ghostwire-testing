@@ -112,11 +112,11 @@ func New(cfg Config) (*Manager, error) {
 	}, nil
 }
 
-// Up creates (idempotently) the interface, assigns the Ghostwire IP,
-// brings the link up, applies the private key/listen port/initial peers,
-// and installs an OS route for every peer's AllowedIPs pointing at this
-// interface. If an interface with the same name already exists it is
-// deleted first, so this is safe to call after an unclean shutdown.
+// Up creates the interface, assigns the Ghostwire IP, brings the link up,
+// applies the private key/listen port/initial peers, and installs an OS
+// route for every peer's AllowedIPs pointing at this interface. A repeated
+// call on this Manager is a no-op. An interface with the same name that
+// already exists is never replaced; Up returns an error instead.
 //
 // If any step fails after the interface has been created, Up removes that
 // interface itself before returning, so a failed Up never leaves a
@@ -129,15 +129,29 @@ func (m *Manager) Up() error {
 	if m.closed {
 		return ErrClosed
 	}
-
-	if existing, err := netlink.LinkByName(m.cfg.InterfaceName); err == nil {
-		if err := netlink.LinkDel(existing); err != nil {
-			return fmt.Errorf(
-				"wireguard: removing existing interface %s: %w",
-				m.cfg.InterfaceName,
-				err,
-			)
+	if m.link != nil {
+		current, err := netlink.LinkByName(m.cfg.InterfaceName)
+		if err != nil {
+			return fmt.Errorf("wireguard: checking owned interface %s: %w", m.cfg.InterfaceName, err)
 		}
+		if current.Attrs().Index != m.link.Attrs().Index {
+			return fmt.Errorf("wireguard: refusing to reuse %s: interface index changed", m.cfg.InterfaceName)
+		}
+		device, err := m.client.Device(m.cfg.InterfaceName)
+		if err != nil {
+			return fmt.Errorf("wireguard: checking owned interface key: %w", err)
+		}
+		if device.PublicKey != m.cfg.PrivateKey.PublicKey() {
+			return fmt.Errorf("wireguard: refusing to reuse %s: interface key changed", m.cfg.InterfaceName)
+		}
+		return nil
+	}
+
+	if _, err := netlink.LinkByName(m.cfg.InterfaceName); err == nil {
+		return fmt.Errorf(
+			"wireguard: interface %s already exists; refusing to replace it",
+			m.cfg.InterfaceName,
+		)
 	}
 
 	link := &netlink.Wireguard{
@@ -484,14 +498,8 @@ func (m *Manager) Close() error {
 	var errs []error
 
 	if m.link != nil {
-		if err := netlink.LinkDel(m.link); err != nil {
-			errs = append(
-				errs,
-				fmt.Errorf(
-					"wireguard: deleting interface: %w",
-					err,
-				),
-			)
+		if err := m.deleteOwnedLink(); err != nil {
+			errs = append(errs, err)
 		}
 		m.link = nil
 	}
@@ -509,4 +517,35 @@ func (m *Manager) Close() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func (m *Manager) deleteOwnedLink() error {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return fmt.Errorf("wireguard: listing interfaces before cleanup: %w", err)
+	}
+	var current netlink.Link
+	for _, link := range links {
+		if link.Attrs().Name == m.cfg.InterfaceName {
+			current = link
+			break
+		}
+	}
+	if current == nil {
+		return nil
+	}
+	if current.Attrs().Index != m.link.Attrs().Index {
+		return fmt.Errorf("wireguard: refusing to delete %s: interface index changed", m.cfg.InterfaceName)
+	}
+	device, err := m.client.Device(m.cfg.InterfaceName)
+	if err != nil {
+		return fmt.Errorf("wireguard: verifying interface ownership before cleanup: %w", err)
+	}
+	if device.PublicKey != m.cfg.PrivateKey.PublicKey() {
+		return fmt.Errorf("wireguard: refusing to delete %s: interface key changed", m.cfg.InterfaceName)
+	}
+	if err := netlink.LinkDel(current); err != nil {
+		return fmt.Errorf("wireguard: deleting interface %s: %w", m.cfg.InterfaceName, err)
+	}
+	return nil
 }
